@@ -1,0 +1,2096 @@
+"""
+LangGraph agent — public entry points (sync + streaming).
+
+This module orchestrates the pipeline:
+  1. Load catalog (catalog_cache)
+  2. Build tools
+  3. Build system prompt (prompt_builder)
+  4. Construct LangGraph (graph_builder)
+  5. Run and extract results (response_helpers)
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import threading
+import time
+import uuid
+from typing import AsyncIterator
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.catalog_cache import invalidate_catalog_cache, load_catalog  # re-export
+from app.agent.catalog_hydration import hydrate_files, merge_hydrated
+from app.agent.graph.graph_builder import build_graph
+from app.agent.llm import get_llm_mini
+from app.services.business_intent_planner import BusinessIntentPlan, build_business_intent_plan
+from app.services.entity_resolver import EntityCandidate, resolve_entities
+from app.services.sql_context_builder import build_sql_context
+from app.services.execution_strategy import plan_execution_strategy
+from app.agent.prompts.prompt_builder import build_system_prompt
+from app.agent.search_normalization import tokenize_search_query
+from app.services.workflow_capability_resolver import resolve_workflow_requirements
+from app.services.semantic_expansion import decide_expansion, render_workflow_continuity_note
+from app.retrieval.semantic_recovery import semantic_recovery_retrieve
+from app.services.workflow_topology import build_workflow_topology
+from app.retrieval.orchestrator import (
+    retrieve_with_scores,
+    retrieval_channel_map as _retrieval_channel_map,
+    retrieval_all_candidate_fids as _retrieval_all_candidate_fids,
+)
+from app.agent.response_helpers import (
+    extract_answer,
+    extract_blob_paths,
+    fallback_answer,
+    fallback_answer_from_outputs,
+    infer_chart,
+)
+from app.agent.state import AgentState
+from app.agent.tools.catalog import build_catalog_tools
+from app.agent.tools.column import build_column_tool
+from app.agent.tools.definition_lookup import build_definition_lookup_tool, load_schema_registry
+from app.agent.tools.sample import build_sample_tool
+from app.agent.tools.relations import build_relations_tool
+from app.agent.tools.sql import build_sql_tools, _execute as _sql_execute
+from app.agent.tools.sql_safety import validate_and_normalise
+from app.agent.tools.stats import build_stats_tool
+from app.core.logger import chat_logger, pipeline_logger
+from app.core import metrics
+from app.core.orchestration_trace import OrchestrationTrace
+import structlog as _structlog
+import traceback as _traceback
+from app.retrieval.embeddings import build_search_text
+from app.services.semantic_policy import get_semantic_policy
+from app.services.graph_health import score_graph_health
+from app.services.file_identity import FileIdentityMap, build_file_identity_map, normalise_identity_key
+from app.services.logical_sql import SQLCanonicalizationError, canonicalize_logical_sql
+from app.services.trust_propagation import avg_ingestion_confidence as _avg_ing_conf
+from app.services.query_confidence import compute_confidence
+
+# Lazy import — planner is only loaded when first query arrives (avoids circular
+# import at module level; semantic_planner imports FileMetadata / FileRelationship).
+_semantic_plan = None
+
+def _get_planner():
+    global _semantic_plan
+    if _semantic_plan is None:
+        from app.services.semantic_planner import plan as _p
+        _semantic_plan = _p
+    return _semantic_plan
+
+# Per-request mutable stores (keyed by request_id)
+_request_stores: dict[str, dict] = {}
+_stores_lock = threading.Lock()
+
+_NO_FILES_MSG = "No files have been ingested yet. Please upload and ingest some files first."
+
+
+def _files_used_from_store(store: dict, file_identities: FileIdentityMap | None) -> list[str]:
+    """Return API-compatible blob paths for canonical file IDs used by SQL."""
+    used: list[str] = []
+    seen: set[str] = set()
+    for file_id in store.get("files_used", []) or []:
+        value = str(file_id)
+        if file_identities and value in file_identities.by_id:
+            value = file_identities.by_id[value].blob_path
+        if value and value not in seen:
+            used.append(value)
+            seen.add(value)
+    return used
+
+
+def _execution_failure_payload(
+    store: dict,
+    *,
+    route: str,
+    tool_calls: int,
+    file_identities: FileIdentityMap | None,
+    retrieved_files: int | None = None,
+    total_files: int | None = None,
+) -> dict | None:
+    """Return a hard-stop payload when SQL failed before data materialized."""
+    attempts = store.get("sql_attempts") or []
+    if not attempts:
+        return None
+    if any(attempt.get("status") == "success" for attempt in attempts):
+        return None
+    if store.get("sql_results"):
+        return None
+
+    failure = store.get("execution_failure") or {}
+    failed = next((attempt for attempt in reversed(attempts) if attempt.get("error")), {})
+    status = failure.get("status") or failed.get("status") or "execution_error"
+    error = failure.get("error") or failed.get("error") or "SQL execution did not complete."
+    answer = (
+        "I could not answer from the data because query execution failed before any result set was materialized. "
+        f"Runtime status: {status}. Error: {error}"
+    )
+    payload = {
+        "answer": answer,
+        "data": [],
+        "chart": None,
+        "route": route,
+        "row_count": 0,
+        "files_used": _files_used_from_store(store, file_identities),
+        "tool_calls": tool_calls,
+        "execution_error": {
+            "status": status,
+            "message": error,
+        },
+    }
+    if retrieved_files is not None:
+        payload["retrieved_files"] = retrieved_files
+    if total_files is not None:
+        payload["total_files"] = total_files
+    return payload
+
+# ── Explicit file-name extractor ─────────────────────────────────────────────
+# When the user writes "on file_a.csv" or "use file_b.csv",
+# we detect that mention and pin the matching catalog entry at the TOP of the
+# shortlist so the retrieval ranking can never override the user's choice.
+_HASH_PREFIX_RE = re.compile(r'^[0-9a-f]{8}_', re.IGNORECASE)
+
+
+def _extract_mentioned_files(query: str, full_catalog: list[dict]) -> list[dict]:
+    """Return catalog entries whose filename appears verbatim in the user query.
+
+    Matching is case-insensitive. The 8-hex-char upload hash prefix
+    (e.g. 'dba1285e_') is stripped before comparison so the user never has
+    to know about internal storage names.
+    """
+    if not query:
+        return []
+    query_lower = query.lower()
+    mentioned: list[dict] = []
+    seen: set[str] = set()
+    for entry in full_catalog:
+        blob = entry.get("blob_path", "")
+        filename = blob.rsplit("/", 1)[-1]                          # drop any folder prefix
+        clean = _HASH_PREFIX_RE.sub("", filename).lower()           # drop hash prefix
+        stem = clean.rsplit(".", 1)[0] if "." in clean else clean   # drop extension
+        fid = entry.get("file_id", "")
+        # Match full filename (with ext) OR stem — both case-insensitive.
+        # Require stem length ≥ 4 to avoid false positives on short tokens.
+        if fid not in seen and len(stem) >= 4 and (clean in query_lower or stem in query_lower):
+            mentioned.append(entry)
+            seen.add(fid)
+    return mentioned
+
+
+def _prune_summary_shortlist(
+    catalog: list[dict],
+    entity_resolution: dict[str, list[EntityCandidate]],
+    retrieved_with_scores: list,
+    mentioned_entries: list[dict],
+    intent_plan: BusinessIntentPlan,
+    all_parquet_paths: dict[str, str],
+) -> tuple[list[dict], dict[str, str]]:
+    """Keep summary prompts focused on primary-subject evidence files."""
+    behaviors = set(intent_plan.behaviors or [])
+    current_blobs = {e.get("blob_path") for e in catalog}
+    current_parquet = {k: v for k, v in all_parquet_paths.items() if k in current_blobs}
+    if mentioned_entries or not ({"summary", "aggregation"} & behaviors):
+        return catalog, current_parquet
+
+    keep_ids: set[str] = set()
+    for candidates in entity_resolution.values():
+        for candidate in candidates[:6]:
+            if candidate.file_id and candidate.confidence >= 0.70:
+                keep_ids.add(candidate.file_id)
+
+    for meta, _ in (retrieved_with_scores or [])[:4]:
+        file_id = getattr(meta, "file_id", "")
+        if file_id:
+            keep_ids.add(file_id)
+
+    if not keep_ids:
+        return catalog, current_parquet
+
+    pruned = [e for e in catalog if e.get("file_id") in keep_ids]
+    seen_names: set[str] = set()
+    deduped: list[dict] = []
+    for entry in pruned:
+        name = normalise_identity_key(entry.get("blob_path") or entry.get("file_id") or "")
+        if name in seen_names:
+            continue
+        deduped.append(entry)
+        seen_names.add(name)
+
+    if len(deduped) < 3:
+        return catalog, current_parquet
+
+    pruned_blobs = {e.get("blob_path") for e in deduped}
+    parquet_paths = {k: v for k, v in all_parquet_paths.items() if k in pruned_blobs}
+    pipeline_logger.info(
+        "summary_shortlist_pruned",
+        before=len(catalog),
+        after=len(deduped),
+        kept=[e.get("blob_path") for e in deduped],
+        entities=list(entity_resolution.keys()),
+    )
+    return deduped, parquet_paths
+
+
+def _schema_cache_from_catalog(catalog: list[dict], file_identity_map: FileIdentityMap) -> dict[str, dict]:
+    cache: dict[str, dict] = {}
+    for entry in catalog:
+        file_id = str(entry.get("file_id") or "")
+        if not file_id:
+            continue
+        column_names: list[str] = []
+        for col in entry.get("columns_info") or []:
+            if isinstance(col, dict) and col.get("name"):
+                column_names.append(str(col["name"]))
+            elif isinstance(col, str):
+                column_names.append(col)
+        if not column_names:
+            column_names = [str(c) for c in (entry.get("column_names") or []) if isinstance(c, str)]
+        if not column_names:
+            continue
+        identity = file_identity_map.by_id.get(file_id)
+        cache[file_id] = {
+            "logical_table": identity.sql_name if identity else entry.get("blob_path") or file_id,
+            "display_name": identity.display_name if identity else entry.get("blob_path") or file_id,
+            "columns": {name.lower() for name in column_names},
+            "column_names": column_names,
+        }
+    return cache
+
+
+async def _get_approved_neighbor_ids(
+    seed_file_ids: list[str],
+    db: AsyncSession,
+    container_id: str | None = None,
+    cap: int = 50,
+) -> set[str]:
+    """Return file_ids of approved graph neighbors of the given seed files.
+
+    Used to build domain-bounded candidate sets for:
+      1. Lookup-slot injection (retrieval success path)
+      2. Fallback candidate pool (when retrieve_with_scores returns 0)
+
+    One DB query bounded by cap. Never raises — returns empty set on any error.
+    """
+    if not seed_file_ids:
+        return set()
+    try:
+        from sqlalchemy import or_, select as _select  # noqa: PLC0415
+        from app.models.semantic_layer import SemanticRelationship  # noqa: PLC0415
+
+        seed_ids = seed_file_ids[:cap]
+        q = (
+            _select(
+                SemanticRelationship.file_a_id,
+                SemanticRelationship.file_b_id,
+            )
+            .where(
+                or_(
+                    SemanticRelationship.file_a_id.in_(seed_ids),
+                    SemanticRelationship.file_b_id.in_(seed_ids),
+                ),
+                SemanticRelationship.status == "approved",
+                SemanticRelationship.approval_status == "approved",
+            )
+            .limit(cap)
+        )
+        if container_id:
+            q = q.where(SemanticRelationship.container_id == container_id)
+        rows = (await db.execute(q)).all()
+        seed_set = set(seed_ids)
+        return {
+            (fb if fa in seed_set else fa)
+            for fa, fb in rows
+        } - seed_set
+    except Exception:
+        return set()
+
+
+async def _get_workflow_closure_edges(
+    seed_file_ids: list[str],
+    db: AsyncSession,
+    container_id: str | None = None,
+    cap: int = 80,
+) -> list:
+    """Return approved graph edges adjacent to workflow assembly seeds."""
+    seed_ids = [fid for fid in dict.fromkeys(seed_file_ids) if fid][:cap]
+    if not seed_ids:
+        return []
+    try:
+        from sqlalchemy import or_, select as _select  # noqa: PLC0415
+        from app.models.semantic_layer import SemanticRelationship  # noqa: PLC0415
+
+        q = (
+            _select(
+                SemanticRelationship.file_a_id,
+                SemanticRelationship.file_b_id,
+                SemanticRelationship.confidence_score,
+            )
+            .where(
+                or_(
+                    SemanticRelationship.file_a_id.in_(seed_ids),
+                    SemanticRelationship.file_b_id.in_(seed_ids),
+                ),
+                SemanticRelationship.status == "active",
+                SemanticRelationship.approval_status == "approved",
+            )
+            .order_by(SemanticRelationship.confidence_score.desc())
+            .limit(cap)
+        )
+        if container_id:
+            q = q.where(SemanticRelationship.container_id == container_id)
+        return list((await db.execute(q)).all())
+    except Exception as exc:
+        pipeline_logger.warning("workflow_closure_edges_error", error=str(exc)[:200])
+        return []
+
+
+async def _polish_answer(raw: str) -> str:
+    """Polish pass DISABLED — it added a full LLM round-trip (~1500 tokens)
+    for cosmetic rewriting with marginal value. Returns raw unchanged.
+    Kept as a no-op so callers don't break."""
+    return raw
+
+
+def _entry_columns(entry: dict) -> dict[str, str]:
+    cols: list[str] = []
+    for col in entry.get("columns_info") or []:
+        if isinstance(col, dict) and col.get("name"):
+            cols.append(str(col["name"]))
+        elif isinstance(col, str):
+            cols.append(col)
+    if not cols:
+        cols = [str(c) for c in (entry.get("column_names") or []) if isinstance(c, str)]
+    return {c.lower(): c for c in cols}
+
+
+def _has_col(cols: dict[str, str], *names: str) -> str | None:
+    for name in names:
+        if name.lower() in cols:
+            return cols[name.lower()]
+    return None
+
+
+def _sql_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _logical_for_entry(entry: dict, file_identities: FileIdentityMap) -> str:
+    identity = file_identities.by_id.get(str(entry.get("file_id") or ""))
+    return identity.sql_name if identity else str(entry.get("blob_path") or "")
+
+
+def _rank_summary_entry(entry: dict) -> int:
+    name = normalise_identity_key(entry.get("blob_path") or "")
+    if "header" in name or "master" in name:
+        return 0
+    if "line_location" in name or "distribution" in name:
+        return 1
+    if "line" in name or "item" in name:
+        return 2
+    return 3
+
+
+async def _try_entity_summary_fast_path(
+    query: str,
+    ctx: dict,
+    pipeline_start: float,
+) -> dict | None:
+    """Deterministic aggregate for focused year-filtered entity summaries."""
+    try:
+        intent_plan: BusinessIntentPlan = ctx.get("intent_plan")
+        if not intent_plan or "summary" not in set(intent_plan.behaviors or []):
+            return None
+        date_range = str((intent_plan.constraints or {}).get("date_range") or "")
+        if not re.fullmatch(r"20\d{2}", date_range):
+            return None
+        entity_label = str((intent_plan.entities or ["record"])[0] or "record").replace("_", " ").strip() or "record"
+        entity_slug = re.sub(r"[^a-z0-9]+", "_", entity_label.lower()).strip("_") or "record"
+        entity_plural_slug = entity_slug if entity_slug.endswith("s") else f"{entity_slug}s"
+        entity_display = f"{entity_label}(s)"
+
+        catalog = ctx["initial_state"]["catalog"]
+        file_identities: FileIdentityMap | None = ctx.get("file_identity_map")
+        if not catalog or file_identities is None:
+            return None
+
+        by_id = {e.get("file_id"): e for e in catalog if e.get("file_id")}
+        candidate_ids: list[str] = []
+        for candidates in (ctx.get("entity_resolution") or {}).values():
+            for candidate in candidates[:6]:
+                if candidate.file_id in by_id and candidate.file_id not in candidate_ids:
+                    candidate_ids.append(candidate.file_id)
+
+        candidates = [by_id[fid] for fid in candidate_ids if fid in by_id] or catalog
+        primary = next(
+            (
+                entry for entry in sorted(candidates, key=_rank_summary_entry)
+                if _has_col(_entry_columns(entry), "po_header_id", "header_id")
+                and _has_col(_entry_columns(entry), "creation_date", "created_date", "ordered_date", "date")
+            ),
+            None,
+        )
+        if not primary:
+            return None
+
+        primary_cols = _entry_columns(primary)
+        primary_table = _logical_for_entry(primary, file_identities)
+        header_col = _has_col(primary_cols, "po_header_id", "header_id")
+        date_col = _has_col(primary_cols, "creation_date", "created_date", "ordered_date", "date")
+        approved_col = _has_col(primary_cols, "approved_flag", "approval_status", "authorization_status", "status")
+        if not header_col or not date_col:
+            return None
+
+        year_start = f"{date_range}-01-01"
+        year_end = f"{date_range}-12-31"
+        header_expr = _sql_ident(header_col)
+        date_expr = _sql_ident(date_col)
+
+        select_parts = [
+            f"(SELECT COUNT(*) FROM primary_entity) AS total_{entity_plural_slug}",
+        ]
+        if approved_col:
+            status_expr = f"LOWER(CAST({_sql_ident(approved_col)} AS VARCHAR))"
+            positive = "('y','yes','true','approved','a')"
+            select_parts.extend([
+                f"(SELECT COALESCE(SUM(CASE WHEN {status_expr} IN {positive} THEN 1 ELSE 0 END), 0) FROM primary_entity) AS approved_{entity_plural_slug}",
+                f"(SELECT COALESCE(SUM(CASE WHEN {status_expr} IS NULL OR {status_expr} NOT IN {positive} THEN 1 ELSE 0 END), 0) FROM primary_entity) AS pending_approvals",
+            ])
+        else:
+            select_parts.append("CAST(NULL AS BIGINT) AS pending_approvals")
+
+        referenced_tables = [primary_table]
+        delivery_entry = None
+        delivery_sql = "CAST(NULL AS BIGINT) AS pending_delivery_lines"
+        for entry in candidates:
+            if entry is primary:
+                continue
+            cols = _entry_columns(entry)
+            entry_header = _has_col(cols, "po_header_id", "header_id")
+            qty_ordered = _has_col(cols, "quantity", "quantity_ordered", "ordered_quantity")
+            qty_done = _has_col(cols, "quantity_received", "quantity_delivered", "delivered_quantity", "confirmed_quantity")
+            if entry_header and qty_ordered and qty_done:
+                delivery_entry = entry
+                delivery_table = _logical_for_entry(entry, file_identities)
+                referenced_tables.append(delivery_table)
+                delivery_sql = (
+                    f"(SELECT COALESCE(SUM(CASE WHEN COALESCE({_sql_ident(qty_done)}, 0) < COALESCE({_sql_ident(qty_ordered)}, 0) "
+                    f"THEN 1 ELSE 0 END), 0) FROM {delivery_table} "
+                    f"WHERE {_sql_ident(entry_header)} IN (SELECT {header_expr} FROM primary_entity)) AS pending_delivery_lines"
+                )
+                break
+        select_parts.append(delivery_sql)
+
+        invoice_entry = None
+        invoice_sql = "CAST(NULL AS BIGINT) AS invoice_lines"
+        issue_sql = "CAST(NULL AS BIGINT) AS invoice_matching_issues"
+        for entry in candidates:
+            name = normalise_identity_key(entry.get("blob_path") or "")
+            if "invoice" not in name:
+                continue
+            cols = _entry_columns(entry)
+            entry_header = _has_col(cols, "po_header_id", "header_id")
+            entry_line = _has_col(cols, "po_line_id", "line_id")
+            mismatch_col = next((c for key, c in cols.items() if any(tok in key for tok in ("mismatch", "match_issue", "matching_issue", "hold"))), None)
+            if not (entry_header or entry_line):
+                continue
+            invoice_entry = entry
+            invoice_table = _logical_for_entry(entry, file_identities)
+            referenced_tables.append(invoice_table)
+            if entry_header:
+                filter_sql = f"{_sql_ident(entry_header)} IN (SELECT {header_expr} FROM primary_entity)"
+            else:
+                line_table = next(
+                    (e for e in candidates if _has_col(_entry_columns(e), "po_line_id", "line_id") and _has_col(_entry_columns(e), "po_header_id", "header_id")),
+                    None,
+                )
+                if not line_table:
+                    continue
+                line_cols = _entry_columns(line_table)
+                line_table_name = _logical_for_entry(line_table, file_identities)
+                if line_table_name not in referenced_tables:
+                    referenced_tables.append(line_table_name)
+                line_id_col = _has_col(line_cols, "po_line_id", "line_id")
+                line_header_col = _has_col(line_cols, "po_header_id", "header_id")
+                filter_sql = (
+                    f"{_sql_ident(entry_line)} IN (SELECT {_sql_ident(line_id_col)} FROM {line_table_name} "
+                    f"WHERE {_sql_ident(line_header_col)} IN (SELECT {header_expr} FROM primary_entity))"
+                )
+            invoice_sql = f"(SELECT COUNT(*) FROM {invoice_table} WHERE {filter_sql}) AS invoice_lines"
+            if mismatch_col:
+                issue_sql = (
+                    f"(SELECT COALESCE(SUM(CASE WHEN LOWER(CAST({_sql_ident(mismatch_col)} AS VARCHAR)) IN ('y','yes','true','mismatch','issue','hold') "
+                    f"THEN 1 ELSE 0 END), 0) FROM {invoice_table} WHERE {filter_sql}) AS invoice_matching_issues"
+                )
+            break
+        select_parts.extend([invoice_sql, issue_sql])
+
+        sql = (
+            f"WITH primary_entity AS ("
+            f"SELECT * FROM {primary_table} WHERE {date_expr} BETWEEN DATE '{year_start}' AND DATE '{year_end}'"
+            f") SELECT " + ", ".join(select_parts)
+        )
+        canonical = canonicalize_logical_sql(
+            sql,
+            file_identities,
+            allowed_file_ids=ctx.get("allowed_file_ids"),
+        )
+        executable_sql = validate_and_normalise(
+            canonical.executable_sql,
+            allowed_blob_paths=ctx.get("allowed_blob_paths"),
+        )
+        import asyncio as _asyncio
+        loop = _asyncio.get_event_loop()
+        rows, total = await loop.run_in_executor(
+            None,
+            lambda: _sql_execute(
+                executable_sql,
+                ctx["initial_state"]["connection_string"],
+                ctx["initial_state"]["container_name"],
+                max_rows=100,
+            ),
+        )
+        if not rows:
+            return None
+
+        row = rows[0]
+        total_entities = row.get(f"total_{entity_plural_slug}")
+        approved = row.get(f"approved_{entity_plural_slug}")
+        pending = row.get("pending_approvals")
+        pending_delivery = row.get("pending_delivery_lines")
+        invoice_lines = row.get("invoice_lines")
+        invoice_issues = row.get("invoice_matching_issues")
+        invoice_note = (
+            f"{invoice_issues} explicit invoice matching issue(s) were found."
+            if invoice_issues is not None
+            else f"{invoice_lines or 0} related invoice line(s) exist, but no explicit mismatch/status column was available to verify matching issues."
+        )
+        delivery_note = (
+            f"{pending_delivery} line(s) still appear pending delivery."
+            if pending_delivery is not None
+            else "Delivery status could not be verified from the focused schemas."
+        )
+        source_labels: list[str] = []
+        for table in dict.fromkeys(referenced_tables):
+            label = table
+            for identity in file_identities.by_id.values():
+                if identity.sql_name == table:
+                    label = identity.blob_path.rsplit("/", 1)[-1]
+                    break
+            source_labels.append(label)
+        answer = (
+            f"1. **Direct answer** - For {date_range}, {total_entities} {entity_display} were found; "
+            f"{approved if approved is not None else 'unknown'} are approved and {pending if pending is not None else 'unknown'} are pending approval.\n\n"
+            "2. **Key insights**:\n"
+            f"   - **Current status**: {approved if approved is not None else 'No'} approved {entity_display} were verified from {source_labels[0] if source_labels else primary_table}.\n"
+            f"   - **Pending approvals**: {pending if pending is not None else 'Not verifiable'} pending approval record(s) were calculated from the inspected status column.\n"
+            f"   - **Delivery status**: {delivery_note}\n"
+            f"   - **Invoice matching**: {invoice_note}\n\n"
+            "3. **Table note** - See the results table below for the full data.\n\n"
+            f"4. **Source** - Data was sourced from {', '.join(source_labels)} with a {date_range} date filter."
+        )
+        total_ms = round((time.perf_counter() - pipeline_start) * 1000, 2)
+        pipeline_logger.info(
+            "entity_summary_fast_path_complete",
+            query=query,
+            sql=sql,
+            row_count=len(rows),
+            total_duration_ms=total_ms,
+            referenced_tables=referenced_tables,
+        )
+        chart = infer_chart(answer, rows)
+        return {
+            "answer": answer,
+            "data": rows,
+            "chart": chart,
+            "route": "entity_summary",
+            "row_count": total,
+            "files_used": [
+                file_identities.by_id[file_id].blob_path
+                for file_id in canonical.referenced_file_ids
+                if file_id in file_identities.by_id
+            ],
+            "tool_calls": 0,
+        }
+    except Exception as exc:
+        chat_logger.warning("entity_summary_fast_path_error", error=str(exc)[:300])
+        return None
+
+
+# ── Semantic Planner fast path ─────────────────────────────────────────────────
+
+async def _try_planner(
+    query: str,
+    ctx: dict,
+    db,
+    pipeline_start: float,
+) -> dict | None:
+    """Attempt the semantic planner path. Returns result dict on success, None on fallback.
+
+    On success: SQL confidence passes the semantic policy threshold, executes via DataFusion,
+    and synthesized via one LLM call (mini). Skips the full LangGraph agent.
+    On fallback: returns None — caller continues with existing LangGraph path.
+
+    The fallback guarantee: this function NEVER raises. Any exception returns None.
+    """
+    try:
+        catalog = ctx["initial_state"]["catalog"]
+        connection_string = ctx["initial_state"]["connection_string"]
+        container_name = ctx["initial_state"]["container_name"]
+        file_identities: FileIdentityMap | None = ctx.get("file_identity_map")
+        if file_identities is None:
+            chat_logger.info("planner_fallback_to_agent", reason="missing_file_identity_map")
+            return None
+
+        planner = _get_planner()
+        ep = await planner(query, catalog, db, timeout_seconds=2.5)
+
+        # Fallback conditions
+        if ep.fallback_reason or not ep.sql or ep.confidence < get_semantic_policy().planner_fast_path_confidence:
+            chat_logger.info(
+                "planner_fallback_to_agent",
+                reason=ep.fallback_reason or "low_confidence",
+                confidence=round(ep.confidence, 2),
+                planning_ms=ep.planning_ms,
+            )
+            return None
+
+        # ── Canonicalize + execute the planner SQL ───────────────────────────
+        # The planner is allowed to produce only logical SQL. Physical storage
+        # identities and authorization remain owned by runtime canonicalization.
+        import asyncio as _asyncio
+        try:
+            canonical = canonicalize_logical_sql(
+                ep.sql,
+                file_identities,
+                allowed_file_ids=ctx.get("allowed_file_ids"),
+            )
+            executable_sql = validate_and_normalise(
+                canonical.executable_sql,
+                allowed_blob_paths=ctx.get("allowed_blob_paths"),
+            )
+        except (SQLCanonicalizationError, ValueError) as exc:
+            chat_logger.info(
+                "planner_fallback_to_agent",
+                reason="planner_sql_canonicalization_failed",
+                error=str(exc)[:200],
+                sql_preview=ep.sql[:200],
+            )
+            return None
+
+        chat_logger.info(
+            "planner_executing",
+            sql_preview=ep.sql[:300],
+            confidence=round(ep.confidence, 2),
+            files=len(ep.files),
+            joins=len(ep.joins),
+        )
+        loop = _asyncio.get_event_loop()
+        rows, total = await loop.run_in_executor(
+            None, lambda: _sql_execute(executable_sql, connection_string, container_name, max_rows=100)
+        )
+
+        if not rows and total == 0:
+            # Planner generated valid SQL but data returned 0 rows — let agent try
+            chat_logger.info("planner_zero_rows_fallback", sql_preview=ep.sql[:200])
+            return None
+
+        # ── Synthesize response with one mini LLM call ───────────────────────
+        import json as _json
+        data_preview = _json.dumps(rows[:25], default=str)
+        synth_prompt = (
+            f"The user asked: {query}\n\n"
+            f"Query returned {total} row(s) (showing first {min(len(rows), 25)}):\n"
+            f"{data_preview}\n\n"
+            "Write a concise, precise analytical response. Include key totals, "
+            "top values, and observations. Use numbers. Be direct."
+        )
+        llm_resp = await get_llm_mini().ainvoke([
+            SystemMessage(content=(
+                "You are an enterprise ERP data analyst. Answer the user's question "
+                "based ONLY on the data provided. Be specific with numbers."
+            )),
+            HumanMessage(content=synth_prompt),
+        ])
+        answer = llm_resp.content if hasattr(llm_resp, "content") else str(llm_resp)
+
+        total_ms = round((time.perf_counter() - pipeline_start) * 1000, 2)
+        chat_logger.info(
+            "planner_path_complete",
+            total_ms=total_ms,
+            rows=len(rows),
+            planning_ms=ep.planning_ms,
+            route="planner",
+        )
+        pipeline_logger.info(
+            "final_answer",
+            query=query,
+            answer=answer,
+            row_count=len(rows),
+            tool_calls=0,
+            route="planner",
+            total_duration_ms=total_ms,
+        )
+
+        chart = infer_chart(answer, rows)
+        return {
+            "answer": answer,
+            "data": rows,
+            "chart": chart,
+            "route": "planner",
+            "row_count": total,
+            "files_used": [
+                file_identities.by_id[file_id].blob_path
+                for file_id in canonical.referenced_file_ids
+                if file_id in file_identities.by_id
+            ],
+            "tool_calls": 0,
+        }
+
+    except Exception as exc:
+        chat_logger.warning(
+            "planner_path_error",
+            error=str(exc)[:300],
+            fallback="agent",
+        )
+        return None
+
+# ── Shortlist sizing (governed by RetrievalPolicy) ────────────────────────────────────────────
+# See server/app/policies/retrieval_policy.py for rationale on each value.
+from app.policies.retrieval_policy import get_retrieval_policy as _get_retrieval_policy  # noqa: E402
+from app.policies.confidence_policy import get_confidence_policy as _get_confidence_policy  # noqa: E402
+_rp = _get_retrieval_policy()
+_SHORTLIST_TOP_K       = _rp.shortlist_top_k
+_LOOKUP_RESERVED_SLOTS = _rp.lookup_reserved_slots
+
+# Lookup-file detection lives in search_normalization so the search_catalog
+# tool can apply the same heuristic.  Re-exported here under the old private
+# name to keep call sites unchanged.
+from app.agent.search_normalization import is_lookup_file as _is_lookup_file  # noqa: E402
+
+
+# ── Shared context builder ────────────────────────────────────────────────────
+
+async def _build_agent_context(
+    query: str,
+    db: AsyncSession,
+    conversation_context: str = "",
+    user_id: str = "",
+    is_admin: bool = True,
+    allowed_domains: list[str] | None = None,
+    container_id: str | None = None,
+    prior_files: list[str] | None = None,
+    request_trace_id: str | None = None,
+) -> dict | None:
+    """
+    Shared setup for both streaming and non-streaming entry points.
+    Returns None if no catalog data exists.
+    """
+    # ── STEP 1: USER QUERY RECEIVED ──────────────────────────────────────────
+    pipeline_logger.info(
+        "query_received",
+        query=query,
+        has_conversation_context=bool(conversation_context),
+        conversation_context_preview=(conversation_context[:300] if conversation_context else ""),
+    )
+
+    cached = await load_catalog(db, allowed_domains=None if is_admin else allowed_domains, container_id=container_id)
+    if not cached:
+        metrics.inc("catalog_miss_count")
+        pipeline_logger.warning("catalog_empty", query=query, reason="no files ingested yet")
+        return None
+
+    # ── STEP 2: CATALOG LOADED ───────────────────────────────────────────────
+    pipeline_logger.info(
+        "catalog_loaded",
+        query=query,
+        container=cached["container_name"],
+        file_count=len(cached["catalog"]),
+        parquet_count=len(cached["parquet_paths_all"]),
+        files=[f.get("blob_path", "") for f in cached["catalog"]],
+    )
+
+    full_catalog = cached["catalog"]
+    connection_string = cached["connection_string"]
+    container_name = cached["container_name"]
+    parquet_blob_path = cached["parquet_blob_path"]
+    all_parquet_paths = cached["parquet_paths_all"]
+
+    # ── STEP 2b: SCHEMA REGISTRY — load field definitions from any uploaded
+    # data-dictionary files for this container.  Returns {} if none registered.
+    # This is pre-loaded once here so all tool builders can share the same dict
+    # without repeating SQL queries at each tool call.
+    resolved_container_id = container_id or (
+        full_catalog[0].get("container_id") if full_catalog else None
+    )
+
+    # ── STEP 2b + 2.4 (PARALLEL): Schema registry + Business intent plan ─────
+    # These two are independent: one is an async DB query, the other is an LLM
+    # call. Running in parallel saves the latency of whichever completes first.
+    field_definitions, intent_plan = await asyncio.gather(
+        load_schema_registry(db, resolved_container_id, connection_string, container_name),
+        build_business_intent_plan(query),
+    )
+    intent_plan: BusinessIntentPlan  # type narrowing hint
+
+    # ── Create per-request orchestration trace ────────────────────────────────
+    # Trace accumulates decision telemetry at each stage and is emitted once
+    # at pipeline completion. Created here so it can be passed through ctx.
+    # Use the caller-supplied trace_id when available so all events share one id.
+    req_id_for_trace = request_trace_id or uuid.uuid4().hex
+    trace = OrchestrationTrace(request_id=req_id_for_trace)
+    trace.set_planner(intent_plan)
+
+    # Canonical request-local file identity map. The LLM sees logical table
+    # names; runtime owns file IDs, blob paths, parquet paths, and ACL checks.
+    file_identity_map = build_file_identity_map(full_catalog, all_parquet_paths, container_name)
+    allowed_file_ids = file_identity_map.allowed_file_ids()
+    allowed_blob_paths = file_identity_map.allowed_physical_uris()
+    trace.set_file_identity_map(file_identity_map)
+
+    # ── STEP 2.45: ENTITY RESOLUTION ─────────────────────────────────────────
+    # Deterministic, metadata-driven. Answers WHERE each planner entity lives.
+    # One batch DB query (column_semantic_roles). No LLM. No schema-wide scans.
+    # Phase 2 (future): entity_resolution will constrain retrieve_with_scores()
+    # scoring so files matching resolved entities rank higher in the shortlist.
+    entity_resolution: dict[str, list[EntityCandidate]] = await resolve_entities(
+        intent_plan.entities, full_catalog, db, top_k=6
+    )
+    trace.set_entity_resolver(entity_resolution)
+
+    # ── Resolver pins: files that MUST survive retrieval pruning ─────────────
+    # Threshold governed by ConfidencePolicy.resolver_pin_threshold (0.85).
+    # Only "semantic_role_match" and strong dimension matches qualify.
+    # Below this, results are probabilistic overlaps that shouldn't override
+    # retrieval ranking (avoids false positives from partial matches).
+    _RESOLVER_PIN_THRESHOLD = _get_confidence_policy().resolver_pin_threshold
+    resolver_pinned_blobs: set[str] = {
+        c.table
+        for candidates in entity_resolution.values()
+        for c in candidates
+        if c.confidence >= _RESOLVER_PIN_THRESHOLD
+    }
+    # file_ids for the same anchors — passed to retrieve_with_scores so
+    # graph_expand uses them as extra seeds and their relationship neighbors
+    # enter RRF fusion (depth-1 expansion via SemanticRelationship).
+    resolver_pinned_file_ids: list[str] = [
+        e["file_id"]
+        for e in full_catalog
+        if e.get("blob_path") in resolver_pinned_blobs and e.get("file_id")
+    ] if resolver_pinned_blobs else []
+
+    # ── STEP 2.5: RETRIEVAL — filter catalog to top-K relevant files ─────────
+    # Run the 9-stage retrieval pipeline (temporal → BM25 → fuzzy → vector →
+    # graph_expand → RRF). Only the relevant files go into the system prompt.
+    # The full catalog is still passed to build_catalog_tools so search_catalog
+    # can still scan all files if needed.
+    retrieved_with_scores = []
+    retrieval_error: str | None = None
+    _workflow_retrieval_channels: dict[str, list[str]] = {}
+    _workflow_retrieval_candidate_ids: set[str] = set()
+    if user_id:
+        try:
+            retrieved_with_scores = await retrieve_with_scores(
+                query, user_id, is_admin, db, top_k=_SHORTLIST_TOP_K,
+                container_id=container_id,
+                anchor_file_ids=resolver_pinned_file_ids or None,
+            )
+        except Exception as exc:
+            retrieval_error = str(exc)[:200]
+            chat_logger.warning("retrieval_error_fallback", error=retrieval_error)
+
+    # ── In-memory keyword scorer (used for fallback AND for lookup-slot fill) ─
+    q_words = tokenize_search_query(query)
+
+    # IDF weights — rare tokens (those that appear in few catalog files)
+    # are far more discriminative than common ones. Without this, a unique
+    # filename token and a common descriptive token can receive the same weight.
+    # Computed once per request: O(N_files × N_tokens), trivial.
+    _N = max(1, len(full_catalog))
+    _doc_freq: dict[str, int] = {}
+    _file_blobs: list[str] = []
+    _file_search_text: list[str] = []
+    _file_col_text: list[str] = []
+    for _e in full_catalog:
+        st = build_search_text(_e).lower()
+        bp = (_e.get("blob_path") or "").lower()
+        cnames: list[str] = []
+        for c in (_e.get("columns_info") or []):
+            if isinstance(c, dict) and c.get("name"):
+                cnames.append(c["name"])
+        if not cnames:
+            cnames = [c for c in (_e.get("column_names") or []) if isinstance(c, str)]
+        ct = " ".join(cnames).lower()
+        _file_search_text.append(st)
+        _file_blobs.append(bp)
+        _file_col_text.append(ct)
+        # Only count each token once per file (document frequency).
+        seen_in_file: set[str] = set()
+        for w in q_words:
+            if w in seen_in_file:
+                continue
+            if w in st or w in bp or w in ct:
+                _doc_freq[w] = _doc_freq.get(w, 0) + 1
+                seen_in_file.add(w)
+    # Smoothed IDF: log((N + 1) / (df + 1)) + 1 — always positive, dampens
+    # very common tokens, gives unique tokens (df=1) the largest weight.
+    _idf = {w: math.log((_N + 1) / (_doc_freq.get(w, 0) + 1)) + 1.0 for w in q_words}
+
+    # O(1) reverse index: blob_path → array position. Eliminates the O(N)
+    # list.index() scan that _kw_score previously performed on every file lookup.
+    _blob_to_idx: dict[str, int] = {bp: i for i, bp in enumerate(_file_blobs)}
+
+    def _kw_score(e: dict) -> float:
+        bp = (e.get("blob_path") or "").lower()
+        idx = _blob_to_idx.get(bp)
+        if idx is not None:
+            search_text = _file_search_text[idx]
+            column_text = _file_col_text[idx]
+        else:
+            search_text = build_search_text(e).lower()
+            cnames: list[str] = []
+            for c in (e.get("columns_info") or []):
+                if isinstance(c, dict) and c.get("name"):
+                    cnames.append(c["name"])
+            if not cnames:
+                cnames = [c for c in (e.get("column_names") or []) if isinstance(c, str)]
+            column_text = " ".join(cnames).lower()
+
+        score = 0.0
+        for w in q_words:
+            weight = _idf.get(w, 1.0)
+            # Filename / blob_path hit is the strongest signal; a unique
+            # filename token should dominate the ranking.
+            if w in bp:
+                score += 3.0 * weight
+            if w in column_text:
+                score += 2.0 * weight
+            if w in search_text:
+                score += 1.0 * weight
+        return score
+
+    if retrieved_with_scores:
+        retrieved_ids = {meta.file_id for meta, _ in retrieved_with_scores}
+        catalog = [e for e in full_catalog if e.get("file_id") in retrieved_ids]
+
+        # ── Inject resolver-pinned files ──────────────────────────────────────
+        # Entity tables with high resolver confidence (≥0.85) are prepended so
+        # embeddings ranking cannot accidentally prune the authoritative source.
+        # Deduplication: skip any file already present in the retrieval result.
+        if resolver_pinned_blobs:
+            _retrieved_file_ids = {e.get("file_id") for e in catalog}
+            _resolver_injected = [
+                e for e in full_catalog
+                if e.get("blob_path") in resolver_pinned_blobs
+                and e.get("file_id") not in _retrieved_file_ids
+            ]
+            if _resolver_injected:
+                catalog = _resolver_injected + catalog
+                pipeline_logger.info(
+                    "resolver_pins_injected",
+                    pinned=[e.get("blob_path") for e in _resolver_injected],
+                    entities=list(entity_resolution.keys()),
+                    path="retrieval",
+                )
+
+        # ── Pin files from the previous turn ─────────────────────────────────
+        # If the user is asking a follow-up ("give me 20 rows", "filter by X"),
+        # retrieval may rank unrelated files higher. Force any blob_path that
+        # was actually queried in the last 3 assistant turns to stay in the
+        # shortlist, avoiding context drift between turns.
+        if prior_files:
+            already_in_ids = {e.get("file_id") for e in catalog}
+            for blob in prior_files:
+                pinned = next((e for e in full_catalog if e.get("blob_path") == blob and e.get("file_id") not in already_in_ids), None)
+                if pinned:
+                    catalog.append(pinned)
+                    already_in_ids.add(pinned.get("file_id"))
+            pipeline_logger.info("prior_files_pinned", pinned=prior_files)
+
+        # ── Reserve slots for master / lookup files ───────────────────────────
+        # Lookup injection is scoped to the approved semantic neighborhood of
+        # the retrieved files only. Prevents globally-visible lookup tables
+        # (e.g. unrelated domain tables) from being injected into queries that
+        # retrieved a domain-bounded result set via BM25/vector/graph.
+        already_in = {e.get("blob_path") for e in catalog}
+        _retrieved_fids = {meta.file_id for meta, _ in retrieved_with_scores}
+        try:
+            _lookup_neighbor_ids = await _get_approved_neighbor_ids(
+                list(_retrieved_fids), db, container_id=container_id
+            )
+        except Exception:
+            _lookup_neighbor_ids = set()
+        _lookup_eligible_ids = _retrieved_fids | _lookup_neighbor_ids
+        lookup_pool = [
+            e for e in full_catalog
+            if _is_lookup_file(e)
+            and e.get("blob_path") not in already_in
+            and e.get("file_id") in _lookup_eligible_ids
+        ]
+        # Rank lookup pool by keyword score (still query-aware: a "supplier
+        # master" outranks "calendar lookup" when the query is about suppliers).
+        lookup_pool.sort(key=_kw_score, reverse=True)
+        injected_lookups = lookup_pool[:_LOOKUP_RESERVED_SLOTS]
+        catalog = catalog + injected_lookups
+
+        parquet_paths_all = {
+            k: v for k, v in all_parquet_paths.items()
+            if k in {e.get("blob_path") for e in catalog}
+        }
+        pipeline_logger.info(
+            "retrieval_filtered",
+            query=query,
+            total_files=len(full_catalog),
+            retrieved_files=len(catalog),
+            top_scores=[(meta.file_id, round(s, 4)) for meta, s in retrieved_with_scores[:5]],
+            lookup_eligible_neighbor_count=len(_lookup_neighbor_ids),
+            lookup_slots_added=[e.get("blob_path") for e in injected_lookups],
+        )
+        trace.set_retrieval_fusion(
+            retrieved_with_scores=retrieved_with_scores,
+            shortlist=catalog,
+            resolver_pins=list(resolver_pinned_blobs),
+            fallback=False,
+        )
+        # ── Per-file retrieval decision telemetry ───────────────────────────────────
+        # Read per-channel membership from the context vars set by retrieve_with_scores().
+        # These are Task-local and safe under concurrent async workloads.
+        _ch_map     = _retrieval_channel_map.get()
+        _cand_fids  = _retrieval_all_candidate_fids.get()
+        _workflow_retrieval_channels = dict(_ch_map)
+        _workflow_retrieval_candidate_ids = set(_cand_fids)
+        _short_fids = {meta.file_id for meta, _ in retrieved_with_scores}
+        _inj_fids   = {e.get("file_id") for e in injected_lookups if e.get("file_id")}
+        _prior_blobs = set(prior_files) if prior_files else set()
+        _td_shortlisted = [
+            {
+                "file":            (getattr(meta, "blob_path", "") or meta.file_id)[:80],
+                "channels":        _ch_map.get(meta.file_id, []),
+                "rrf_score":       round(float(score), 5),
+                "resolver_pin":    getattr(meta, "blob_path", "") in resolver_pinned_blobs,
+                "lookup_injected": meta.file_id in _inj_fids,
+                "prior_pin":       getattr(meta, "blob_path", "") in _prior_blobs,
+            }
+            for meta, score in retrieved_with_scores[:20]
+        ]
+        _low_rrf_rejected = [
+            {
+                "file_id":         fid[:8],
+                "rejected_reason": "low_rrf_rank",
+                "channels":        _ch_map.get(fid, []),
+            }
+            for fid in list(_cand_fids - _short_fids)[:10]
+        ]
+        _outside_boundary_rejected = [
+            {
+                "file":            (e.get("blob_path", "") or (e.get("file_id") or ""))[:80],
+                "rejected_reason": "outside_graph_boundary",
+            }
+            for e in full_catalog
+            if _is_lookup_file(e) and e.get("file_id") not in _lookup_eligible_ids
+        ][:10]
+        trace.set_retrieval_decision(
+            shortlisted=_td_shortlisted,
+            rejected=(_low_rrf_rejected + _outside_boundary_rejected)[:20],
+        )
+        _grounding_quality = "retrieved"  # RRF-based retrieval succeeded normally
+    else:
+        # ── Domain-bounded fallback ───────────────────────────────────────────
+        # Retrieval returned 0 (or errored). Instead of starting from
+        # full_catalog, use resolver-pinned file_ids as structural domain
+        # anchors and expand to their approved graph neighbors to produce a
+        # relationship-scoped candidate pool.
+        # Only if no structural anchors exist does the pool degrade to the
+        # full catalog (logged explicitly as full_catalog_degraded).
+        # Staged semantic recovery — replaces keyword-only fallback.
+        # Attempts: role-cluster matching → 2-hop graph expansion →
+        # semantic bridging → keyword scoring (last resort only).
+        _recovered_candidates, _grounding_quality = await semantic_recovery_retrieve(
+            query, full_catalog, entity_resolution,
+            resolver_pinned_file_ids or [], db,
+            _SHORTLIST_TOP_K * 3,  # large pool so lookup-slot injection works
+            container_id,
+            retrieval_channels=_workflow_retrieval_channels,
+        )
+        # Apply the same lookup-injection logic as the retrieval path.
+        primary = _recovered_candidates[: _SHORTLIST_TOP_K - _LOOKUP_RESERVED_SLOTS]
+        primary_blobs = {e.get("blob_path") for e in primary}
+        lookup_pool = [
+            e for e in _recovered_candidates
+            if _is_lookup_file(e) and e.get("blob_path") not in primary_blobs
+        ]
+        catalog = primary + lookup_pool[:_LOOKUP_RESERVED_SLOTS]
+
+        # ── Inject resolver-pinned files (fallback path) ──────────────────────
+        if resolver_pinned_blobs:
+            _fallback_file_ids = {e.get("file_id") for e in catalog}
+            _resolver_injected = [
+                e for e in full_catalog
+                if e.get("blob_path") in resolver_pinned_blobs
+                and e.get("file_id") not in _fallback_file_ids
+            ]
+            if _resolver_injected:
+                catalog = _resolver_injected + catalog
+                pipeline_logger.info(
+                    "resolver_pins_injected",
+                    pinned=[e.get("blob_path") for e in _resolver_injected],
+                    entities=list(entity_resolution.keys()),
+                    path="fallback",
+                )
+
+        # Pin prior files in the fallback path too
+        if prior_files:
+            already_blobs = {e.get("blob_path") for e in catalog}
+            for blob in prior_files:
+                pinned = next((e for e in full_catalog if e.get("blob_path") == blob and blob not in already_blobs), None)
+                if pinned:
+                    catalog.append(pinned)
+                    already_blobs.add(blob)
+
+        parquet_paths_all = {
+            k: v for k, v in all_parquet_paths.items()
+            if k in {e.get("blob_path") for e in catalog}
+        }
+        if retrieval_error:
+            reason = f"retrieval_error: {retrieval_error}"
+        elif user_id:
+            reason = "no retrieval results"
+        else:
+            reason = "no user_id"
+        pipeline_logger.info(
+            "retrieval_fallback",
+            query=query,
+            reason=reason,
+            grounding_quality=_grounding_quality,
+            recovery_pool=len(_recovered_candidates),
+            total_files=len(full_catalog),
+            fallback_files=[e.get("blob_path") for e in catalog],
+        )
+        trace.set_retrieval_fusion(
+            retrieved_with_scores=[],
+            shortlist=catalog,
+            resolver_pins=list(resolver_pinned_blobs),
+            fallback=True,
+        )
+        metrics.inc("catalog_fallback_count")
+
+    # ── STEP 2.55: PIN EXPLICITLY-MENTIONED FILES ────────────────────────────
+    # If the user named a specific file,
+    # force that file to the front of the shortlist regardless of retrieval rank.
+    # This is done AFTER all retrieval/lookup logic so nothing can push it out.
+    mentioned_entries = _extract_mentioned_files(query, full_catalog)
+    mentioned_file_names: list[str] = []
+    if mentioned_entries:
+        mentioned_ids = {e.get("file_id") for e in mentioned_entries}
+        catalog = mentioned_entries + [e for e in catalog if e.get("file_id") not in mentioned_ids]
+        mentioned_file_names = [
+            _HASH_PREFIX_RE.sub("", e.get("blob_path", "").rsplit("/", 1)[-1])
+            for e in mentioned_entries
+        ]
+        pipeline_logger.info(
+            "explicit_file_pinned",
+            query=query[:200],
+            pinned=mentioned_file_names,
+        )
+
+    # ── Top-ranked blobs for focused system-prompt context ───────────────────
+    # Top-3 files by RRF retrieval score receive full column_stats context in
+    # the prompt. All other shortlisted files get a compact summary to keep
+    # total token load bounded without dropping any file from the shortlist.
+    if retrieved_with_scores:
+        _top_rrf_ids = {meta.file_id for meta, _ in retrieved_with_scores[:3]}
+        top_blob_paths: set[str] = {
+            e.get("blob_path") for e in catalog
+            if e.get("file_id") in _top_rrf_ids and e.get("blob_path")
+        }
+    else:
+        top_blob_paths = {e.get("blob_path") for e in catalog[:3] if e.get("blob_path")}
+
+    # ── STEP 2.56: WORKFLOW CAPABILITY RESOLUTION ────────────────────────────
+    # Derives which semantic capability domains are required for this query and
+    # which are already covered by the current shortlist. Pure in-memory —
+    # zero LLM calls, zero DB queries. Uses column_semantic_roles loaded as
+    # part of the lean catalog (catalog_cache.load_catalog).
+    _workflow_seed_ids = [e.get("file_id") for e in catalog if e.get("file_id")]
+    _workflow_edge_rows = await _get_workflow_closure_edges(
+        _workflow_seed_ids + list(_workflow_retrieval_candidate_ids)[:20],
+        db,
+        container_id=container_id,
+    )
+    _workflow_reqs = resolve_workflow_requirements(
+        entity_resolution,
+        full_catalog,
+        catalog,
+        query_text=query,
+        retrieval_channels=_workflow_retrieval_channels,
+        retrieval_candidate_ids=_workflow_retrieval_candidate_ids,
+        approved_edges=_workflow_edge_rows,
+        closure_seed_ids=_workflow_seed_ids,
+    )
+    pipeline_logger.info("workflow_requirements", **_workflow_reqs.to_dict())
+
+    # ── STEP 2.57: ADAPTIVE SEMANTIC EXPANSION ───────────────────────────────
+    # Targeted domain-filling: if required semantic domains are missing from
+    # the shortlist, add the smallest set of files that covers them.
+    # Bounded to _MAX_EXPANSION_SLOTS additional files. Runs BEFORE hydration
+    # so expanded files are included in the same hydration batch.
+    _expansion = decide_expansion(
+        workflow_reqs=_workflow_reqs,
+        exec_strategy=None,       # not yet computed at this stage
+        intent_plan=intent_plan,
+        confidence=None,          # not yet computed at this stage
+        current_shortlist=catalog,
+        full_catalog=full_catalog,
+        query_words=q_words,
+        retrieval_channels=_workflow_retrieval_channels,
+    )
+    if _expansion.should_expand:
+        _full_by_id = {e.get("file_id"): e for e in full_catalog if e.get("file_id")}
+        _current_ids = {e.get("file_id") for e in catalog}
+        _new_entries = [
+            _full_by_id[c.file_id]
+            for c in _expansion.expansion_candidates
+            if c.file_id not in _current_ids and c.file_id in _full_by_id
+        ]
+        if _new_entries:
+            catalog = catalog + _new_entries
+            # Rebuild parquet paths for the expanded shortlist
+            parquet_paths_all = {
+                k: v for k, v in all_parquet_paths.items()
+                if k in {e.get("blob_path") for e in catalog}
+            }
+            pipeline_logger.info("shortlist_expanded", **_expansion.to_dict())
+            _workflow_reqs = resolve_workflow_requirements(
+                entity_resolution,
+                full_catalog,
+                catalog,
+                query_text=query,
+                retrieval_channels=_workflow_retrieval_channels,
+                retrieval_candidate_ids=_workflow_retrieval_candidate_ids,
+                approved_edges=_workflow_edge_rows,
+                closure_seed_ids=_workflow_seed_ids,
+            )
+            pipeline_logger.info("workflow_requirements_after_expansion", **_workflow_reqs.to_dict())
+
+    _workflow_continuity_note = render_workflow_continuity_note(
+        _workflow_reqs,
+        _expansion,
+        full_catalog,
+    )
+
+    catalog, parquet_paths_all = _prune_summary_shortlist(
+        catalog,
+        entity_resolution,
+        retrieved_with_scores,
+        mentioned_entries,
+        intent_plan,
+        all_parquet_paths,
+    )
+    if "summary" in set(intent_plan.behaviors or []):
+        top_blob_paths = {e.get("blob_path") for e in catalog if e.get("blob_path")}
+
+    # ── STEP 2.6: HYDRATE HEAVY FIELDS for the shortlist only ───────────────
+    # The cached catalog is intentionally lean (no columns_info samples,
+    # sample_rows, or column_stats). We now load those heavy fields ONLY for
+    # the K shortlisted files. At ~10 KB per record this stays bounded
+    # (≤300 KB per request) regardless of total catalog size.
+    shortlist_ids = [e["file_id"] for e in catalog if e.get("file_id")]
+    heavy_by_file = await hydrate_files(db, shortlist_ids)
+    catalog = [merge_hydrated(e, heavy_by_file.get(e.get("file_id"))) for e in catalog]
+    # The shortlist is what the system prompt shows the LLM. The FULL catalog
+    # (with hydrated heavy fields where available) is what discovery tools
+    # bind to, so the LLM can inspect any file it surfaces via search_catalog
+    # without "File not found in catalog" failures.
+    full_catalog = [
+        merge_hydrated(e, heavy_by_file.get(e.get("file_id"))) for e in full_catalog
+    ]
+    sample_rows_by_blob = {
+        e["blob_path"]: e.get("sample_rows") or []
+        for e in catalog
+        if e.get("blob_path") and e.get("sample_rows")
+    }
+    pipeline_logger.info(
+        "catalog_hydrated",
+        shortlist_size=len(catalog),
+        hydrated_files=len(heavy_by_file),
+        sample_rows_files=len(sample_rows_by_blob),
+    )
+
+    # ── STEP 2.7: VALIDATED SQL CONTEXT ──────────────────────────────────────
+    # Two batch queries (approved joins + column_semantic_roles) scoped to the
+    # final shortlisted files. Result is injected into the system prompt as a
+    # read-only constraint block so the LLM uses validated join paths and
+    # column bindings instead of free-form semantic guessing.
+    # Non-fatal: an empty SQLContext produces no prompt section.
+    sql_ctx = await build_sql_context(catalog, db, file_identities=file_identity_map)
+    sql_context_note = sql_ctx.to_prompt_section()
+    trace.set_approved_joins(sql_ctx)
+
+    # ── STEP 2.75: WORKFLOW TOPOLOGY ─────────────────────────────────────────
+    # One additional DB query scoped to the shortlist file_ids. Returns:
+    #   - reachable_paths: joins available via non-shortlisted intermediate tables
+    #   - orphaned_tables: shortlisted files with no approved edges
+    # Injected separately into the system prompt (not merged into sql_context_note)
+    # so the planner can reason about multi-hop reachability independently.
+    _wf_topology = await build_workflow_topology(
+        catalog,
+        db,
+        full_catalog=full_catalog,
+        file_identities=file_identity_map,
+    )
+    if _wf_topology.topology_note:
+        pipeline_logger.info(
+            "workflow_topology",
+            direct_paths=len(_wf_topology.direct_paths),
+            reachable_paths=len(_wf_topology.reachable_paths),
+            orphaned_tables=len(_wf_topology.orphaned_tables),
+        )
+
+    # ── STEP 2.8: EXECUTION STRATEGY ─────────────────────────────────────────
+    # Pure graph-connectivity analysis — no LLM calls, no DB queries.
+    # Runs Union-Find over approved_joins to find connected components in the
+    # shortlist. Determines whether to execute as a single joined SQL, multiple
+    # per-cluster SQLs, or fully independent analyses.
+    # Prevents the LLM from hallucinating joins between unrelated domains.
+    exec_strategy = plan_execution_strategy(catalog, sql_ctx)
+    exec_strategy_note = exec_strategy.to_prompt_section()
+    pipeline_logger.info(
+        "execution_strategy_planned",
+        mode=exec_strategy.mode,
+        clusters=len(exec_strategy.clusters),
+        cluster_sizes=[len(c.file_ids) for c in exec_strategy.clusters],
+    )
+    trace.set_execution_strategy(exec_strategy)
+    # Both constraint sections are injected at the same prompt location
+    # (before HOW TO WORK), so combine them into a single note.
+    sql_context_note = "\n\n".join(filter(None, [sql_context_note, exec_strategy_note]))
+
+    # ── STEP 2.9: GRAPH HEALTH + ORCHESTRATION CONFIDENCE ───────────────────
+    # graph_health (pure CPU) and _avg_ing_conf (pure math) are independent of
+    # each other — compute concurrently in a thread-pool executor. Both depend
+    # only on data already fetched above. Non-blocking: failures produce neutral
+    # scores and never prevent execution.
+    _meta_list = [m for m, _ in retrieved_with_scores] if retrieved_with_scores else []
+    _gh_loop = asyncio.get_running_loop()
+    graph_health, _avg_ing = await asyncio.gather(
+        _gh_loop.run_in_executor(None, score_graph_health, catalog, sql_ctx),
+        _gh_loop.run_in_executor(None, _avg_ing_conf, _meta_list),
+    )
+    if graph_health.health_level in ("degraded", "poor"):
+        metrics.inc("graph_health_degraded_count")
+        pipeline_logger.warning(
+            "graph_health_issue",
+            health_level=graph_health.health_level,
+            anomaly_flags=graph_health.anomaly_flags,
+            edge_coverage=graph_health.edge_coverage,
+            confidence_p50=graph_health.confidence_p50,
+            weak_edge_ratio=graph_health.weak_edge_ratio,
+        )
+
+    confidence = compute_confidence(
+        retrieved_with_scores=retrieved_with_scores,
+        sql_ctx=sql_ctx,
+        entity_resolution=entity_resolution,
+        exec_strategy=exec_strategy,
+        repair_attempts=0,   # initial pre-execution pass; sql.py increments this counter separately
+        graph_health=graph_health,
+    )
+    if confidence.level == "low":
+        metrics.inc("low_confidence_query_count")
+
+    pipeline_logger.info(
+        "orchestration_confidence",
+        score=confidence.score,
+        level=confidence.level,
+        signals=confidence.signals,
+        graph_health=graph_health.health_level,
+    )
+
+    # ── Policy snapshot: capture active thresholds for offline debugging ──────
+    trace.set_policy_snapshot()
+
+    # ── Grounding quality telemetry ───────────────────────────────────────────
+    # Summarises how completely this request's shortlist was hydrated,
+    # how many approved relationships back the joins, and whether the
+    # retrieval path was normal (RRF) or degraded (fallback).
+    trace.set_grounding_quality(
+        hydrated_files=len(heavy_by_file),
+        shortlist_size=len(catalog),
+        sample_rows_available=len(sample_rows_by_blob),
+        approved_relationships=len(getattr(sql_ctx, "approved_joins", []) or []),
+        graph_health_level=graph_health.health_level,
+        graph_edge_coverage=getattr(graph_health, "edge_coverage", None),
+        retrieval_degraded=len(retrieved_with_scores) == 0,
+        grounding_quality=_grounding_quality,
+    )
+
+    # ── Phase 6: Trust propagation trace ──────────────────────────────────
+    # Summarise ingestion trust across the shortlisted files and emit the
+    # degradation chain so operators can trace WHY confidence degraded.
+    _cp_snap = _get_confidence_policy()
+    _attenuated_count = sum(
+        1 for m in _meta_list
+        if m.ingestion_confidence_score is not None
+        and m.ingestion_confidence_score < _cp_snap.ingestion_neutral
+    )
+    trace.set_trust_propagation(
+        avg_ingestion_confidence=_avg_ing,
+        attenuated_file_count=_attenuated_count,
+        degradation_chain=confidence.degradation_chain,
+    )
+    if confidence.degradation_chain:
+        pipeline_logger.info(
+            "confidence_degradation",
+            chain=confidence.degradation_chain,
+            score=confidence.score,
+            avg_ingestion=round(_avg_ing, 3),
+        )
+
+    # ── Phase 8: Calibration diagnostics ─────────────────────────────────────
+    # Records modifier_breakdown + replay_inputs from the ConfidenceScore into
+    # the orchestration trace.  Enables offline score reproduction and modifier
+    # attribution without re-running the pipeline.
+    trace.set_calibration_diagnostics(confidence)
+
+    # ── Confidence attribution telemetry ──────────────────────────────────────
+    # Human-readable per-component breakdown: answers "why did confidence drop?"
+    # without requiring inspection of raw modifier_breakdown or replay_inputs.
+    trace.set_confidence_attribution(confidence)
+
+    # Per-request state store
+    req_id = req_id_for_trace   # reuse the trace correlation ID as the request ID
+    store: dict = {}
+    with _stores_lock:
+        _request_stores[req_id] = store
+    store["_inspected_schemas"] = _schema_cache_from_catalog(catalog, file_identity_map)
+
+    # ── Request-local orchestration scratchpad ────────────────────────────────
+    # Stores deterministic computations produced during context-build so that
+    # tools and downstream code can reuse them without re-derivation.
+    # Request-local only — never shared across users, never persisted.
+    # Destroyed unconditionally in the `finally` block of the entry point.
+    store["_scratchpad"] = {
+        "blob_to_idx": _blob_to_idx,            # O(1) blob_path → array index
+        "file_search_text": _file_search_text,  # precomputed per-file search text
+        "file_col_text": _file_col_text,        # precomputed per-file column text
+        "idf": _idf,                            # query-term IDF weights
+        "intent_entities": list(intent_plan.entities) if intent_plan else [],
+        "confidence_level": confidence.level,
+        "confidence_score": confidence.score,
+    }
+
+    # Build tools
+    all_tools = []
+    all_tools.extend(build_sql_tools(
+        connection_string, container_name, parquet_blob_path, store,
+        allowed_blob_paths=allowed_blob_paths,
+        file_identities=file_identity_map,
+        allowed_file_ids=allowed_file_ids,
+        sql_ctx=sql_ctx,  # repair layer uses approved joins/columns as constraints
+    ))
+    # search_catalog uses the lean full catalog so it can find any file
+    # without paying the heavy-field cost.
+    # db is passed so get_file_schema can fetch real column types from Postgres
+    # when the lean catalog entry lacks them (i.e. file not in hydration shortlist).
+    all_tools.extend(build_catalog_tools(
+        full_catalog, all_parquet_paths, container_name, db,
+        file_identities=file_identity_map,
+        state_store=store,
+    ))
+    # inspect_column — bound to full catalog with optional schema dict enrichment.
+    # For non-hydrated files, falls back to a bounded SQL probe.
+    # When field_definitions is non-empty, automatically appends business meaning
+    # to the output (e.g. SHKZG → "Debit/Credit indicator: S=debit, H=credit").
+    all_tools.extend(
+        build_column_tool(
+            full_catalog, all_parquet_paths, container_name, connection_string,
+            field_definitions=field_definitions,
+            file_identities=file_identity_map,
+        )
+    )
+    # lookup_field_definition — standalone tool for explicit semantic lookups.
+    # Uses the same pre-loaded dict as inspect_column — zero extra SQL calls.
+    all_tools.extend(build_definition_lookup_tool(field_definitions))
+    all_tools.extend(build_relations_tool(db, full_catalog, file_identities=file_identity_map))
+    all_tools.extend(build_stats_tool(store))
+    # inspect_data_format previews rows. Same full-catalog binding as
+    # inspect_column; cached sample_rows for shortlist files, SQL probe
+    # fallback for the rest.
+    all_tools.extend(build_sample_tool(
+        full_catalog, all_parquet_paths, container_name, connection_string,
+        file_identities=file_identity_map,
+    ))
+
+    # Build graph and system prompt concurrently — both are pure CPU computation
+    # with no shared mutable state. Overlapping them hides whichever is slower.
+    _build_loop = asyncio.get_running_loop()
+    graph, system_prompt = await asyncio.gather(
+        _build_loop.run_in_executor(None, build_graph, all_tools),
+        _build_loop.run_in_executor(
+            None,
+            lambda: build_system_prompt(
+                catalog=catalog,
+                parquet_paths_all=parquet_paths_all,
+                parquet_blob_path=parquet_blob_path,
+                container_name=container_name,
+                sample_rows_by_blob=sample_rows_by_blob,
+                conversation_context=conversation_context,
+                total_file_count=len(full_catalog),
+                mentioned_files=mentioned_file_names or None,
+                sql_context_note=sql_context_note,
+                top_blob_paths=top_blob_paths,
+                workflow_topology_note="\n\n".join(filter(None, [
+                    _workflow_continuity_note,
+                    _wf_topology.topology_note,
+                ])),
+                file_identities=file_identity_map,
+            ),
+        ),
+    )
+
+    # ── Log the complete system prompt so we can audit exactly what the LLM sees ──
+    pipeline_logger.info(
+        "system_prompt_built",
+        query=query,
+        container=container_name,
+        catalog_file_count=len(catalog),
+        parquet_file_count=len(parquet_paths_all),
+        has_conversation_context=bool(conversation_context),
+        system_prompt=system_prompt,  # full prompt, no truncation
+    )
+
+    initial_state: AgentState = {
+        "messages": [SystemMessage(content=system_prompt), HumanMessage(content=query)],
+        "catalog": catalog,
+        "connection_string": connection_string,
+        "container_name": container_name,
+        "parquet_blob_path": parquet_blob_path,
+        "tool_call_count": 0,
+        "request_id": req_id,
+        "broaden_nudges": 0,
+        # Model selection is now error-driven (see _should_escalate_to_primary in
+        # graph_builder.py). is_first_turn is kept for backward state-shape compat
+        # but no longer controls which LLM gets called.
+        "is_first_turn": False,
+    }
+
+    return {
+        "graph": graph,
+        "initial_state": initial_state,
+        "store": store,
+        "req_id": req_id,
+        "trace": trace,
+        "catalog_len": len(catalog),
+        "total_files": len(full_catalog),
+        "container_name": container_name,
+        "parquet_blob_path": parquet_blob_path,
+        "file_identity_map": file_identity_map,
+        "allowed_file_ids": allowed_file_ids,
+        "allowed_blob_paths": allowed_blob_paths,
+        "intent_plan": intent_plan,
+        "entity_resolution": entity_resolution,
+        "graph_health": graph_health,
+        "confidence": confidence,
+    }
+
+
+# ── Public entry point ────────────────────────────────────────────────────────
+
+async def run_agent_query(
+    query: str,
+    db: AsyncSession,
+    *,
+    conversation_context: str = "",
+    user_id: str = "",
+    is_admin: bool = True,
+    allowed_domains: list[str] | None = None,
+    container_id: str | None = None,
+    prior_files: list[str] | None = None,
+    actor_email: str = "",
+    actor_role: str = "",
+) -> dict:
+    """
+    Main entry point for the agentic query pipeline.
+    Returns {answer, data, chart, route, row_count, files_used, tool_calls}.
+    """
+    pipeline_start = time.perf_counter()
+    _req_trace_id = uuid.uuid4().hex
+    _structlog.contextvars.bind_contextvars(
+        trace_id=_req_trace_id,
+        actor_user_id=user_id or None,
+        actor_email=actor_email or None,
+        actor_role=actor_role or None,
+    )
+
+    try:
+        ctx = await _build_agent_context(query, db, conversation_context, user_id, is_admin, allowed_domains, container_id, prior_files, request_trace_id=_req_trace_id)
+    except Exception as exc:
+        chat_logger.exception("agent_context_error", error=str(exc)[:400], query=query[:200])
+        return {
+            "answer": "An error occurred while preparing your query. Please try again.",
+            "data": [], "chart": None,
+        }
+    if not ctx:
+        return {"answer": _NO_FILES_MSG, "data": [], "chart": None}
+
+    # Pull req_id early so we can clean up the request store on every exit path
+    # (planner fast-path, agent path, and exception paths all converge here).
+    req_id = ctx["req_id"]
+
+    # ── Semantic Planner fast path ────────────────────────────────────────────
+    # For deterministic structured queries (aggregations, time-filtered analytics),
+    # the planner resolves join paths from the ontology layer and generates SQL
+    # directly — bypassing the full LangGraph agent. Falls back automatically.
+    entity_summary_result = await _try_entity_summary_fast_path(query, ctx, pipeline_start)
+    if entity_summary_result:
+        with _stores_lock:
+            _request_stores.pop(req_id, None)
+        return entity_summary_result
+
+    planner_result = await _try_planner(query, ctx, db, pipeline_start)
+    if planner_result:
+        # Store was registered during _build_agent_context; clean it up here
+        # since the agent try/finally block below is never reached on this path.
+        with _stores_lock:
+            _request_stores.pop(req_id, None)
+        return planner_result
+
+    graph = ctx["graph"]
+    initial_state = ctx["initial_state"]
+    store = ctx["store"]
+    trace: OrchestrationTrace = ctx["trace"]
+
+    chat_logger.info("agent_start",
+                     query=query[:200],
+                     file_count=ctx["catalog_len"],
+                     container=ctx["container_name"],
+                     has_parquet=ctx["parquet_blob_path"] is not None)
+
+    try:
+        final_state = await graph.ainvoke(initial_state)
+    except Exception as exc:
+        chat_logger.exception("agent_error", error=str(exc)[:400])
+        trace.set_execution_outcome(rows=0, total=0, duration_ms=0.0, error=str(exc)[:200])
+        trace.emit()
+        return {
+            "answer": "An error occurred while processing your query. Please try again.",
+            "data": [], "chart": None,
+        }
+    finally:
+        with _stores_lock:
+            _request_stores.pop(req_id, None)
+
+    # Extract results
+    final_msgs = final_state["messages"]
+    answer = extract_answer(final_msgs)
+    sql_results = store.get("sql_results", [])
+    tool_calls_made = final_state.get("tool_call_count", 0)
+    total_ms = round((time.perf_counter() - pipeline_start) * 1000, 2)
+
+    chat_logger.info("agent_complete",
+                     tool_calls=tool_calls_made,
+                     row_count=len(sql_results),
+                     total_duration_ms=total_ms,
+                     answer_preview=answer[:200])
+
+    failure_payload = _execution_failure_payload(
+        store,
+        route="agent",
+        tool_calls=tool_calls_made,
+        file_identities=ctx.get("file_identity_map"),
+    )
+    if failure_payload:
+        err = failure_payload.get("execution_error") or {}
+        trace.set_execution_outcome(
+            rows=0,
+            total=0,
+            duration_ms=total_ms,
+            error=str(err.get("message") or "execution failure")[:200],
+        )
+        trace.emit()
+        pipeline_logger.info(
+            "final_answer",
+            query=query,
+            answer=failure_payload["answer"],
+            row_count=0,
+            tool_calls=tool_calls_made,
+            total_duration_ms=total_ms,
+            execution_error=err,
+        )
+        return failure_payload
+
+    # ── FINAL STEP: ANSWER READY ─────────────────────────────────────────────
+    pipeline_logger.info(
+        "final_answer",
+        query=query,
+        answer=answer,
+        row_count=len(sql_results),
+        tool_calls=tool_calls_made,
+        total_duration_ms=total_ms,
+    )
+
+    if not answer and sql_results:
+        answer = "Here are the results:"
+    elif not answer and not sql_results:
+        answer = fallback_answer(final_msgs)
+
+    # Polish pass — gpt-4o-mini makes the answer warmer and more client-friendly
+    answer = await _polish_answer(answer)
+
+    chart = infer_chart(answer, sql_results)
+    sql_total_rows = store.get("sql_total_rows", len(sql_results))
+
+    # Emit orchestration trace for this request
+    trace.set_execution_outcome(
+        rows=len(sql_results),
+        total=sql_total_rows,
+        duration_ms=total_ms,
+    )
+    trace.emit()
+
+    return {
+        "answer": answer,
+        "data": sql_results,
+        "chart": chart,
+        "route": "agent",
+        "row_count": sql_total_rows,
+        "files_used": list({
+            blob
+            for msg in final_msgs
+            if isinstance(msg, ToolMessage)
+            for blob in extract_blob_paths(msg.content)
+        }) or _files_used_from_store(store, ctx.get("file_identity_map")),
+        "tool_calls": tool_calls_made,
+    }
+
+
+# ── Streaming entry point ────────────────────────────────────────────────────
+
+async def run_agent_query_stream(
+    query: str,
+    db: AsyncSession,
+    *,
+    conversation_context: str = "",
+    user_id: str = "",
+    is_admin: bool = True,
+    allowed_domains: list[str] | None = None,
+    container_id: str | None = None,
+    prior_files: list[str] | None = None,
+    actor_email: str = "",
+    actor_role: str = "",
+) -> AsyncIterator[dict]:
+    """
+    Streaming variant of run_agent_query.
+
+    Yields dicts:
+      {"type": "thinking", "tool": tool_name}
+      {"type": "token", "content": str}
+      {"type": "tool_result", "tool": name, "preview": str}
+      {"type": "done", "payload": {answer, data, chart, ...}}
+    """
+    pipeline_start = time.perf_counter()
+    _req_trace_id = uuid.uuid4().hex
+    _structlog.contextvars.bind_contextvars(
+        trace_id=_req_trace_id,
+        actor_user_id=user_id or None,
+        actor_email=actor_email or None,
+        actor_role=actor_role or None,
+    )
+
+    try:
+        ctx = await _build_agent_context(query, db, conversation_context, user_id, is_admin, allowed_domains, container_id, prior_files, request_trace_id=_req_trace_id)
+    except Exception as exc:
+        chat_logger.exception("agent_context_error", error=str(exc)[:400], query=query[:200])
+        yield {
+            "type": "done",
+            "payload": {
+                "answer": "An error occurred while preparing your query. Please try again.",
+                "data": [], "chart": None, "route": "agent", "row_count": 0,
+                "files_used": [], "tool_calls": 0,
+            },
+        }
+        return
+    if not ctx:
+        yield {
+            "type": "done",
+            "payload": {
+                "answer": _NO_FILES_MSG,
+                "data": [], "chart": None, "route": "agent", "row_count": 0,
+                "files_used": [], "tool_calls": 0,
+            },
+        }
+        return
+
+    # Emit retrieval summary so the frontend can show "Searching N files…"
+    yield {
+        "type": "pipeline_step",
+        "step": "retrieval",
+        "retrieved_files": ctx["catalog_len"],
+        "total_files": ctx["total_files"],
+    }
+
+    # Pull req_id early so we can clean up the request store on every exit path.
+    req_id = ctx["req_id"]
+
+    # ── Semantic Planner fast path (streaming) ────────────────────────────────
+    # Try the planner before spinning up the LangGraph agent. If it produces a
+    # high-confidence plan, we execute + synthesize without any agent tool calls.
+    yield {"type": "thinking", "tool": "semantic_planner"}
+    planner_result = await _try_planner(query, ctx, db, pipeline_start)
+    if planner_result:
+        # Store was registered during _build_agent_context; clean it up here
+        # since the agent try/finally block below is never reached on this path.
+        with _stores_lock:
+            _request_stores.pop(req_id, None)
+        # Stream the answer tokens then emit done
+        for ch in planner_result["answer"].split():
+            yield {"type": "token", "content": ch + " "}
+        yield {"type": "done", "payload": planner_result}
+        return
+
+    graph = ctx["graph"]
+    initial_state = ctx["initial_state"]
+    store = ctx["store"]
+    trace: OrchestrationTrace = ctx["trace"]
+
+    chat_logger.info("agent_stream_start", query=query[:200], file_count=ctx["catalog_len"])
+
+    answer_tokens: list[str] = []
+    tool_calls_made = 0
+    files_used: set[str] = set()
+    tool_outputs: list[str] = []
+    # Buffer chunks for the CURRENT LLM call. We only flush them to the user
+    # at on_chat_model_end *if* the response has no tool_calls (i.e. it is the
+    # final user-facing answer). Intermediate planning / "let me check the
+    # schema next" narration is discarded so the user never sees it.
+    pending_chunks: list[str] = []
+
+    try:
+        async for event in graph.astream_events(initial_state, version="v2"):
+            kind = event["event"]
+
+            if kind == "on_chat_model_stream":
+                chunk = event["data"].get("chunk")
+                if chunk:
+                    tool_calls = getattr(chunk, "tool_calls", None) or getattr(chunk, "tool_call_chunks", None)
+                    if tool_calls:
+                        continue
+                    content = chunk.content if hasattr(chunk, "content") else ""
+                    if content and isinstance(content, str):
+                        # Buffer only — do NOT yield yet. We don't know whether
+                        # this LLM call is the final answer or an intermediate
+                        # reasoning turn until on_chat_model_end fires.
+                        pending_chunks.append(content)
+
+            elif kind == "on_chat_model_start":
+                # New LLM call starting — reset the buffer.
+                # NOTE: We do NOT log the input here. agent_node already emits
+                # `llm_input` for the same invocation; logging again here would
+                # duplicate every LLM Input/Decision panel in the UI and made
+                # the pipeline trace look like the model was being called twice.
+                pending_chunks = []
+
+            elif kind == "on_chat_model_end":
+                # Determine whether this LLM turn produced tool calls so we know
+                # whether to flush the buffered chunks. Do NOT log the response
+                # here — agent_node already emits `llm_output` for the same call.
+                resp = event["data"].get("output")
+                resp_tool_calls = getattr(resp, "tool_calls", None) if resp else None
+
+                # Flush buffered chunks ONLY if this LLM turn produced no tool
+                # calls — i.e. it is the final answer the user should see.
+                # Intermediate planning / "now I'll check the schema" narration
+                # is dropped on the floor so the user only sees the result.
+                if (
+                    pending_chunks
+                    and not resp_tool_calls
+                    and not _execution_failure_payload(
+                        store,
+                        route="agent",
+                        tool_calls=tool_calls_made,
+                        file_identities=ctx.get("file_identity_map"),
+                    )
+                ):
+                    for piece in pending_chunks:
+                        answer_tokens.append(piece)
+                        yield {"type": "token", "content": piece}
+                pending_chunks = []
+
+            elif kind == "on_tool_start":
+                tool_name = event.get("name", "")
+                tool_input = event["data"].get("input", {})
+                tool_calls_made += 1
+                pipeline_logger.info(
+                    "tool_call_start",
+                    tool=tool_name,
+                    iteration=tool_calls_made,
+                    input=tool_input,  # full args, no truncation
+                )
+                yield {"type": "thinking", "tool": tool_name}
+
+            elif kind == "on_tool_end":
+                tool_name = event.get("name", "")
+                tool_output = event["data"].get("output", "")
+                pipeline_logger.info(
+                    "tool_call_end",
+                    tool=tool_name,
+                    iteration=tool_calls_made,
+                    output=str(tool_output),  # full output, no truncation
+                )
+                tool_output_str = tool_output if isinstance(tool_output, str) else str(tool_output)
+                if isinstance(tool_output, str):
+                    files_used.update(extract_blob_paths(tool_output))
+                if tool_output_str:
+                    tool_outputs.append(tool_output_str)
+
+    except Exception as exc:
+        chat_logger.exception("agent_stream_error", error=str(exc)[:400])
+        trace.set_execution_outcome(rows=0, total=0, duration_ms=0.0, error=str(exc)[:200])
+        trace.emit()
+        yield {
+            "type": "done",
+            "payload": {
+                "answer": "An error occurred while processing your query. Please try again.",
+                "data": [], "chart": None, "route": "agent",
+                "row_count": 0, "files_used": [], "tool_calls": 0,
+            },
+        }
+        return
+    finally:
+        with _stores_lock:
+            _request_stores.pop(req_id, None)
+
+    final_answer = "".join(answer_tokens) if answer_tokens else ""
+    sql_results = store.get("sql_results", [])
+    total_ms = round((time.perf_counter() - pipeline_start) * 1000, 2)
+
+    chat_logger.info("agent_stream_complete",
+                     tool_calls=tool_calls_made,
+                     row_count=len(sql_results),
+                     total_duration_ms=total_ms,
+                     answer_len=len(final_answer))
+
+    failure_payload = _execution_failure_payload(
+        store,
+        route="agent",
+        tool_calls=tool_calls_made,
+        file_identities=ctx.get("file_identity_map"),
+        retrieved_files=ctx["catalog_len"],
+        total_files=ctx["total_files"],
+    )
+    if failure_payload:
+        err = failure_payload.get("execution_error") or {}
+        trace.set_execution_outcome(
+            rows=0,
+            total=0,
+            duration_ms=total_ms,
+            error=str(err.get("message") or "execution failure")[:200],
+        )
+        trace.emit()
+        pipeline_logger.info(
+            "final_answer",
+            query=query,
+            answer=failure_payload["answer"],
+            row_count=0,
+            tool_calls=tool_calls_made,
+            total_duration_ms=total_ms,
+            execution_error=err,
+        )
+        yield {"type": "token", "content": failure_payload["answer"]}
+        yield {"type": "done", "payload": failure_payload}
+        return
+
+    # ── FINAL STEP: ANSWER READY ─────────────────────────────────────────────
+    pipeline_logger.info(
+        "final_answer",
+        query=query,
+        answer=final_answer,
+        row_count=len(sql_results),
+        tool_calls=tool_calls_made,
+        total_duration_ms=total_ms,
+    )
+
+    # ── Silent-model recovery ─────────────────────────────────────────────────
+    # gpt-4o-mini sometimes produces zero text tokens in its final turn after a
+    # multi-tool chain (it just stops without writing the answer). Detect this
+    # and do one focused synthesis call from the SQL results / tool outputs so
+    # the user always gets a real answer rather than a hollow fallback.
+    _HOLLOW = {
+        "", "Here are the results:",
+        "I've gathered enough data. Let me summarise.",
+    }
+    if final_answer.strip() in _HOLLOW and tool_calls_made > 0:
+        _context_parts: list[str] = []
+        if sql_results:
+            import json as _j
+            _context_parts.append(
+                f"Query returned {len(sql_results)} rows (first 15 shown):\n"
+                + _j.dumps(sql_results[:15], default=str)
+            )
+        if tool_outputs:
+            _context_parts.append("Tool outputs:\n" + "\n---\n".join(tool_outputs[-3:]))
+        if not _context_parts:
+            _context_parts.append(
+                f"The system executed {tool_calls_made} tool call(s) but the queries returned 0 rows. "
+                "Explain that the data was not found and describe what was searched."
+            )
+        if _context_parts:
+            try:
+                _synth_resp = await get_llm_mini().ainvoke([
+                    SystemMessage(content=(
+                        "You are an ERP data analyst. The user asked a question and the "
+                        "system executed queries to find the answer. Write a clear, direct "
+                        "response based on the query results below. Include key numbers, "
+                        "totals, and observations. If 0 rows were returned, say the data "
+                        "was not found and briefly explain what was searched."
+                    )),
+                    HumanMessage(content=(
+                        f"User question: {query}\n\n"
+                        + "\n\n".join(_context_parts)
+                    )),
+                ])
+                if _synth_resp.content:
+                    final_answer = _synth_resp.content
+                    # Stream the synthesized answer so clients see tokens (not blank)
+                    yield {"type": "token", "content": final_answer}
+                    chat_logger.info("synthesis_fallback_used",
+                                     query=query[:100],
+                                     tool_calls=tool_calls_made,
+                                     sql_rows=len(sql_results))
+            except Exception as _synth_exc:
+                chat_logger.warning("synthesis_fallback_error", error=str(_synth_exc)[:200])
+
+    if not final_answer and sql_results:
+        final_answer = "Here are the results:"
+    elif not final_answer:
+        final_answer = fallback_answer_from_outputs(tool_outputs)
+
+    # Polish pass — no-op currently, kept for future use
+    final_answer = await _polish_answer(final_answer)
+
+    chart = infer_chart(final_answer, sql_results)
+    sql_total_rows = store.get("sql_total_rows", len(sql_results))
+
+    # Emit orchestration trace for this request (streaming path)
+    trace.set_execution_outcome(
+        rows=len(sql_results),
+        total=sql_total_rows,
+        duration_ms=total_ms,
+    )
+    trace.emit()
+
+    yield {
+        "type": "done",
+        "payload": {
+            "answer": final_answer,
+            "data": sql_results,
+            "chart": chart,
+            "route": "agent",
+            "row_count": sql_total_rows,
+            "files_used": list(files_used) or _files_used_from_store(store, ctx.get("file_identity_map")),
+            "tool_calls": tool_calls_made,
+            "retrieved_files": ctx["catalog_len"],
+            "total_files": ctx["total_files"],
+        },
+    }
